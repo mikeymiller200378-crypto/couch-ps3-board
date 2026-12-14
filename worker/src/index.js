@@ -110,18 +110,36 @@ async function readFeed(r) {
   return { data: feedItems(await readFeedHead(r.body, FEED_ITEMS), FEED_ITEMS), bad: 'no items' };
 }
 
-// Frankfurter's time series (https://frankfurter.dev): {data: {dates, rates: {code: [value]}}},
-// the dates oldest first and each value CURRENCY per one unit of the code (Frankfurter gives the
-// codes per one CURRENCY, so each is inverted).
+// Frankfurter API v2 returns {date, base, quote, rate} records.
+// Convert them into {dates, rates}, with each value CURRENCY per one unit of the quote code.
 async function readFx(r) {
   const { data } = await readJson(r);
-  const rt = data && data.rates;
-  if (!rt || typeof rt !== 'object') return { data: null };
-  const dates = Object.keys(rt).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
-  const codes = new Set(dates.flatMap((d) => Object.keys(rt[d] || {})));
+  if (!Array.isArray(data)) return { data: null, bad: 'bad JSON' };
+
+  const dates = [...new Set(
+    data
+      .map((x) => x && x.date)
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d || ''))
+  )].sort();
+
+  const codes = [...new Set(
+    data.map((x) => x && x.quote).filter(Boolean)
+  )];
+
   const rates = {};
-  for (const c of codes) rates[c] = dates.map((d) => (Number.isFinite(rt[d][c]) && rt[d][c] > 0 ? 1 / rt[d][c] : null));
-  return { data: { dates, rates }, bad: 'no dates' };
+  for (const c of codes) {
+    rates[c] = dates.map((d) => {
+      const item = data.find((x) => x && x.date === d && x.quote === c);
+      return item && Number.isFinite(item.rate) && item.rate > 0
+        ? 1 / item.rate
+        : null;
+    });
+  }
+
+  return {
+    data: { dates, rates },
+    bad: dates.length ? null : 'no dates',
+  };
 }
 
 // The rates' window: FX_DAYS calendar days, so 30 days of chart and the day before them.
@@ -201,8 +219,13 @@ export const UPSTREAMS = {
   // still gives the last rates, stale.
   fx: {
     host: 'frankfurter.dev',
-    url: (env, now) => `https://api.frankfurter.dev/v1/${addDays(localDate(now, env.TZ || 'UTC'), -FX_DAYS)}..?` +
-      new URLSearchParams({ base: home(env), symbols: fxCodes(env).join(',') }),
+    url: (env, now) => 'https://api.frankfurter.dev/v2/rates?' +
+      new URLSearchParams({
+        from: addDays(localDate(now, env.TZ || 'UTC'), -FX_DAYS),
+        to: localDate(now, env.TZ || 'UTC'),
+        base: home(env),
+        quotes: fxCodes(env).join(','),
+      }),
     key: (env) => `https://couch.internal/fx?b=${home(env)}&s=${fxCodes(env).join(',')}`,
     ttl: (env) => Number(env.FX_TTL) || FX_TTL,
     read: readFx,
@@ -264,7 +287,7 @@ async function attempt(u, env, now, deps) {
   if (u.load) return u.load(env, now, deps);
   const r = await deps.fetch(u.url(env, now), fetchOpts());
   if (!r.ok) {
-    if (r.body) r.body.cancel().catch(() => {});      // an error page is not read
+    if (r.body) r.body.cancel().catch(() => {});
     return { data: null, bad: `HTTP ${r.status}` };
   }
   return u.read(r, env);
@@ -302,7 +325,7 @@ export async function get(name, env, now, deps) {
   try {
     key = u.key(env, now);
   } catch (e) {
-    return { state: 'none', reason: `${u.host}: ${errWords(e)}`, age: 0, data: null };   // a bad TZ
+    return { state: 'none', reason: `${u.host}: ${errWords(e)}`, age: 0, data: null };
   }
   try {
     const hit = await deps.cache.match(key);
@@ -350,7 +373,7 @@ async function listedSave(feeds, rs, deps) {
     .map((x) => ({ ...x, label: f.label, category: f.category })));
   const old = await listedRead(deps), have = new Set(old.map((x) => x.id));
   if (!fresh.some((x) => !have.has(x.id))) return;
-  const by = new Map([...old, ...fresh].map((x) => [x.id, x]));      // a feed's copy over the old one
+  const by = new Map([...old, ...fresh].map((x) => [x.id, x]));
   const items = [...by.values()].sort((a, b) => (b.at ?? -Infinity) - (a.at ?? -Infinity)).slice(0, LISTED_MAX);
   await deps.cache.put(LISTED_KEY, new Response(JSON.stringify({ items }), {
     headers: { 'content-type': 'application/json', 'cache-control': `max-age=${KEEP_S}` },
@@ -375,8 +398,6 @@ async function newsReply(env, now, deps) {
 // listed (none: state none, and no fetch, so only a link that a configured feed gave is ever
 // fetched), then its page's paragraphs (articleUpstream), else its summary. Always 200, the state
 // in the body.
-// The item of an id: in the cached feeds, else in the listed items (a headline that has left its
-// feed since /news listed it). {item, feed}, or null.
 async function findItem(env, now, deps, id) {
   const feeds = parseFeeds(env.NEWS_FEEDS);
   const rs = await Promise.all(feeds.map((f) => get(newsUpstream(f), env, now, deps)));
@@ -397,7 +418,7 @@ async function findItem(env, now, deps, id) {
 // once and kept in the Cache API as bytes for IMAGE_TTL. 200 with the image's own type (JPEG or
 // PNG only) and its length; a text 404 for anything else (no image, too large, not an image, the
 // fetch failed). Only an item of a cached feed is served: the Worker is no open proxy.
-export const IMAGE_MAX = 1572864;       // 1.5 MB: Couch's IMG_MAX
+export const IMAGE_MAX = 1572864;
 export const IMAGE_TTL = 86400;
 export const IMAGE_TIMEOUT_MS = 6000;
 const IMAGE_TYPES = ['image/jpeg', 'image/png'];
@@ -494,7 +515,6 @@ async function articleReply(env, now, deps, id) {
     } catch { /* no link */ }
     if (!link) return articleText({ now, tz, item, feed, a: { ...summary, reason: 'no link' } });
     const r = await get(articleUpstream({ ...item, link }), env, now, deps);
-    // An old entry (stale) still has the page's text: only no text gives the summary.
     const a = r.data && Array.isArray(r.data.paras) && r.data.paras.length
       ? { state: r.data.cut ? 'cut' : 'ok', paras: r.data.paras } : { ...summary, reason: r.reason };
     return articleText({ now, tz, item, feed, a, photo: !!(imageUrl(item.image) || imageUrl(r.data && r.data.image)) });
@@ -503,9 +523,6 @@ async function articleReply(env, now, deps, id) {
   }
 }
 
-// GET /futbol?d=0|1: the Fútbol page's reply (futbol.js) for today or tomorrow. The template has no
-// source of fixtures, so its state is none: a Worker with one gives futbolText that day's data (the
-// normalized form of futbol.js) as get() gives it.
 export const FUTBOL_NONE = 'no f\u00fatbol source in this Worker';
 export const ECON_NONE = 'no economy source in this Worker';
 function futbolReply(env, now, d) {
@@ -517,18 +534,11 @@ function futbolReply(env, now, d) {
   }
 }
 
-// GET /economia: the Economía page's reply (economia.js, Couch 0.6.0): the indicators of the
-// Argentine economy. The template has no source (the author's private Worker reads the BCRA,
-// INDEC on datos.gob.ar, DolarAPI and ArgentinaDatos: economia.js's catalogue names the ids), so
-// its state is none: a Worker with the sources gives economiaText the econ entry's data, the
-// dollar quotes and the country risk as get() gives them.
 function economiaReply(env, now) {
   const tz = env.TZ || 'UTC';
   return economiaText({ now, tz, r: { state: 'none', reason: ECON_NONE, age: 0, data: null }, usd: null, rp: null });
 }
 
-// A request's dependencies in the runtime (the default export's; the tests give a fake fetch and
-// cache): the fetches and the Cache API calls in the same slots (slots above).
 export function runtimeDeps(ctx, fetchFn = (u, o) => fetch(u, o), cache = caches.default) {
   const run = slots();
   return {
@@ -540,7 +550,6 @@ export function runtimeDeps(ctx, fetchFn = (u, o) => fetch(u, o), cache = caches
   };
 }
 
-// The request with its dependencies, for the tests; the default export wires the runtime's.
 export async function handle(request, env, deps) {
   const url = new URL(request.url);
   const route = request.method === 'GET' ? url.pathname : '';
@@ -553,16 +562,11 @@ export async function handle(request, env, deps) {
     return new Response('not found\n', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8' } });
   }
   const now = deps.now();
-  // No RATES: no rate lines. No COUNTRY: no holiday. No NEWS_FEEDS: no news lines. Every
-  // upstream in parallel, asked in this order (paced() starts 6 at a time): the small answers
-  // first, the feeds (up to 96 KB of each, more for a feed that is not newest first) last.
   const feeds = parseFeeds(env.NEWS_FEEDS);
   const [wx, air, fx, hol, ...rs] = await Promise.all([get('wx', env, now, deps), get('air', env, now, deps),
     fxCodes(env).length ? get('fx', env, now, deps) : null, country(env) ? get('hol', env, now, deps) : null,
     ...feeds.map((f) => get(newsUpstream(f), env, now, deps))]);
   const news = feeds.map((f, i) => ({ label: f.label, weight: f.weight, r: rs[i] }));
-  // Always 200 with the states in the body: a reply that cannot be formatted gives the upstreams
-  // as none with the error, and a bad setting (TZ) the bare lines.
   let text;
   try {
     text = boardText({ now, fx: fx || undefined, wx, air, news, hol: hol || undefined, env });
