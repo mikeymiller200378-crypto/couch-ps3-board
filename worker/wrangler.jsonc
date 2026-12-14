@@ -15,11 +15,10 @@
 // - *_TTL: seconds a cached answer stays fresh (AIR_TTL, the air quality's: WX_TTL's when
 //   absent).
 {
-  "name": "couch-board",
+  "name": "couch-ps3-board",
   "main": "src/entry.js",
   "compatibility_date": "2026-12-08",
-  "workers_dev": false,
-  "routes": [{ "pattern": "board.example.com", "custom_domain": true }],
+  "workers_dev": true,
   "vars": {
     "CITY": "Berlin",
     "LAT": "52.52",
